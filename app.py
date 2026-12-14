@@ -64,25 +64,25 @@ st.markdown("""
 DATA_FILE = "heart_patients_named.csv"
 
 CP_LABELS = {
-    0: "Typical Angina",
-    1: "Atypical Angina",
-    2: "Non-Anginal Pain",
-    3: "Asymptomatic",
+    0: "Typical Angina (0)",
+    1: "Atypical Angina (1)",
+    2: "Non-Anginal Pain (2)",
+    3: "Asymptomatic (3)",
 }
 RESTECG_LABELS = {
-    0: "Normal",
-    1: "ST-T Wave Abnormality",
-    2: "Left Ventricular Hypertrophy",
+    0: "Normal (0)",
+    1: "ST-T Wave Abnormality (1)",
+    2: "Left Ventricular Hypertrophy (2)",
 }
 SLOPE_LABELS = {
-    0: "Upsloping",
-    1: "Flat",
-    2: "Downsloping",
+    0: "Upsloping (0)",
+    1: "Flat (1)",
+    2: "Downsloping (2)",
 }
 THAL_LABELS = {
-    1: "Fixed Defect",
-    2: "Normal Blood Flow",
-    3: "Reversible Defect",
+    1: "Fixed Defect (1)",
+    2: "Normal Blood Flow (2)",
+    3: "Reversible Defect (3)",
 }
 
 def load_dataset() -> pd.DataFrame:
@@ -175,69 +175,165 @@ def get_patient_contributions(pipe: Pipeline, patient_df: pd.DataFrame) -> pd.Da
     transformed = prep.transform(patient_df)
     if hasattr(transformed, "toarray"):
         transformed = transformed.toarray()
-    feature_names = prep.get_feature_names_out()
+    X_vec = transformed[0]
+    feat_names = prep.get_feature_names_out()
 
     if hasattr(model, "coef_"):
-        impacts = transformed[0] * model.coef_[0]
+        raw_contrib = X_vec * model.coef_[0]
     else:
         importances = model.feature_importances_
-        impacts = transformed[0] * importances
+        raw_contrib = np.where(X_vec > 0, importances, -importances * 0.5)
 
-    clean_names = [
-        fn.replace("num__", "").replace("cat__", "")
-        for fn in feature_names
-    ]
-    contrib_df = pd.DataFrame({"Feature": clean_names, "Impact": impacts})
-    contrib_df["AbsImpact"] = contrib_df["Impact"].abs()
-    contrib_df = contrib_df.sort_values("AbsImpact", ascending=False).head(8)
-    return contrib_df.sort_values("Impact", ascending=True)
+    pretty_labels = {
+        "age": f"Age ({int(patient_df['age'].iloc[0])} yrs)",
+        "sex": f"Sex ({'Male' if patient_df['sex'].iloc[0] == 1 else 'Female'})",
+        "cp": f"Chest Pain: {CP_LABELS.get(int(patient_df['cp'].iloc[0]), '')}",
+        "trestbps": f"Resting BP ({int(patient_df['trestbps'].iloc[0])} mmHg)",
+        "chol": f"Cholesterol ({int(patient_df['chol'].iloc[0])} mg/dL)",
+        "fbs": f"Fasting Blood Sugar ({'>120' if patient_df['fbs'].iloc[0] == 1 else '<=120'})",
+        "restecg": f"Resting ECG ({int(patient_df['restecg'].iloc[0])})",
+        "thalach": f"Max Heart Rate ({int(patient_df['thalach'].iloc[0])} bpm)",
+        "exang": f"Exercise Angina ({'Yes' if patient_df['exang'].iloc[0] == 1 else 'No'})",
+        "oldpeak": f"ST Depression ({patient_df['oldpeak'].iloc[0]} mm)",
+        "slope": f"ST Slope ({int(patient_df['slope'].iloc[0])})",
+        "ca": f"Major Vessels ({int(patient_df['ca'].iloc[0])})",
+        "thal": f"Thalassemia ({int(patient_df['thal'].iloc[0])})",
+    }
 
-def build_patient_pdf(patient_info: dict, prob: float, threshold: float, model_name: str, drivers_df: pd.DataFrame) -> bytes:
+    grouped = {}
+    for fname, val in zip(feat_names, raw_contrib):
+        clean_base = fname.split("__")[1].split("_")[0]
+        label = pretty_labels.get(clean_base, clean_base)
+        grouped[label] = grouped.get(label, 0.0) + float(val)
+
+    contrib_df = (
+        pd.DataFrame({"Feature": list(grouped.keys()), "Impact": list(grouped.values())})
+        .assign(AbsImpact=lambda d: d["Impact"].abs())
+        .sort_values("AbsImpact", ascending=True)
+        .tail(8)
+    )
+    return contrib_df
+
+def build_patient_pdf(
+    patient_info: dict,
+    prob: float,
+    threshold: float,
+    model_name: str,
+    drivers_df: pd.DataFrame,
+    clinic_name: str = "CardioCare Heart & Vascular Institute",
+    doctor_name: str = "Dr. A. Mehta, MD (Cardiology)",
+    doctor_reg: str = "Reg. No: MCI-48291",
+) -> bytes:
     pdf = FPDF()
     pdf.add_page()
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.set_text_color(217, 56, 72)
-    pdf.cell(0, 10, "CARDIOVASCULAR SCREENING REPORT", ln=True)
+    pdf.set_auto_page_break(auto=True, margin=15)
+
+    # 1. Crimson Hospital/Clinic Header Banner
+    pdf.set_fill_color(217, 56, 72)
+    pdf.rect(0, 0, 210, 32, "F")
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.set_xy(12, 6)
+    pdf.cell(0, 8, clinic_name.upper(), ln=True)
+    pdf.set_font("Helvetica", "", 10.5)
+    pdf.set_x(12)
+    pdf.cell(0, 7, "CARDIOVASCULAR RISK SCREENING & DIAGNOSTIC SUMMARY REPORT", ln=True)
+
+    # 2. Patient Metadata Header
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_xy(12, 38)
+    pdf.set_font("Helvetica", "B", 12)
+    pdf.cell(95, 8, f"Patient Name: {patient_info['full_name']}")
+    pdf.cell(0, 8, f"Patient ID: {patient_info['patient_id']}", ln=True)
 
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(71, 85, 105)
-    pdf.cell(0, 6, f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Active Model: {model_name}", ln=True)
+    pdf.cell(95, 6, f"Report Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    pdf.cell(0, 6, f"Active Classifier: {model_name}", ln=True)
     pdf.ln(4)
 
-    pdf.set_font("Helvetica", "B", 12)
+    # 3. Color-Coded Risk Summary Banner
+    if prob >= threshold:
+        risk_tier = "HIGH RISK"
+        pdf.set_fill_color(254, 226, 226)
+        pdf.set_text_color(153, 27, 27)
+    elif prob >= threshold * 0.75:
+        risk_tier = "MODERATE RISK"
+        pdf.set_fill_color(254, 243, 199)
+        pdf.set_text_color(146, 64, 14)
+    else:
+        risk_tier = "LOW RISK"
+        pdf.set_fill_color(220, 252, 231)
+        pdf.set_text_color(22, 101, 52)
+
+    pdf.set_font("Helvetica", "B", 11.5)
+    pdf.cell(
+        0,
+        12,
+        f"  Screening Result: {risk_tier}  |  Predicted Probability: {prob * 100:.1f}% (Threshold: {threshold * 100:.0f}%)",
+        border=1,
+        ln=True,
+        fill=True,
+    )
+    pdf.ln(5)
+
+    # 4. Two-Column Shaded Clinical Vitals Table
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(0, 8, f"Patient: {patient_info['full_name']} ({patient_info['patient_id']})", ln=True)
-
-    risk_label = "HIGH RISK" if prob >= threshold else ("MODERATE RISK" if prob >= threshold * 0.75 else "LOW RISK")
     pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 8, f"Predicted Heart Disease Risk: {prob * 100:.1f}%  |  Classification: {risk_label} (Threshold: {threshold:.2f})", ln=True)
-    pdf.ln(4)
-
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 8, "Recorded Clinical Vitals & Biomarkers:", ln=True)
+    pdf.cell(0, 8, "1. Patient Clinical Measurements", ln=True)
     pdf.set_font("Helvetica", "", 10)
+
     vitals = [
-        f"Age: {patient_info['age']} yrs   |   Sex: {'Male' if patient_info['sex'] == 1 else 'Female'}",
-        f"Chest Pain Type: {CP_LABELS.get(patient_info['cp'], patient_info['cp'])}",
-        f"Resting Blood Pressure: {patient_info['trestbps']} mmHg   |   Cholesterol: {patient_info['chol']} mg/dL",
-        f"Max Heart Rate: {patient_info['thalach']} bpm   |   Exercise Angina: {'Yes' if patient_info['exang'] == 1 else 'No'}",
-        f"ST Depression (Oldpeak): {patient_info['oldpeak']}   |   Major Vessels (CA): {patient_info['ca']}",
+        ("Age", f"{int(patient_info['age'])} years", "Sex", "Male" if patient_info["sex"] == 1 else "Female"),
+        ("Chest Pain Type", CP_LABELS.get(int(patient_info["cp"]), str(patient_info["cp"])), "Resting Blood Pressure", f"{int(patient_info['trestbps'])} mmHg"),
+        ("Serum Cholesterol", f"{int(patient_info['chol'])} mg/dL", "Fasting Blood Sugar > 120", "Yes" if patient_info["fbs"] == 1 else "No"),
+        ("Max Heart Rate", f"{int(patient_info['thalach'])} bpm", "Exercise-Induced Angina", "Yes" if patient_info["exang"] == 1 else "No"),
+        ("ST Depression (Oldpeak)", f"{patient_info['oldpeak']} mm", "ST Slope", SLOPE_LABELS.get(int(patient_info["slope"]), str(patient_info["slope"]))),
+        ("Major Vessels (ca)", f"{int(patient_info['ca'])}", "Thalassemia", THAL_LABELS.get(int(patient_info["thal"]), str(patient_info["thal"]))),
     ]
-    for line in vitals:
-        pdf.cell(0, 6, line, ln=True)
 
-    pdf.ln(4)
+    for k1, v1, k2, v2 in vitals:
+        pdf.set_fill_color(241, 245, 249)
+        pdf.cell(48, 7, f" {k1}", border=1, fill=True)
+        pdf.cell(45, 7, f" {v1}", border=1)
+        pdf.cell(50, 7, f" {k2}", border=1, fill=True)
+        pdf.cell(43, 7, f" {v2}", border=1, ln=True)
+
+    # 5. Primary Model Risk Drivers Table
+    pdf.ln(5)
     pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 8, "Top Contributing Features:", ln=True)
+    pdf.cell(0, 8, "2. Primary Model Risk Drivers for This Patient", ln=True)
     pdf.set_font("Helvetica", "", 10)
-    for _, row in drivers_df.iloc[::-1].head(5).iterrows():
-        direction = "+" if row["Impact"] >= 0 else ""
-        pdf.cell(0, 6, f"- {row['Feature']}: {direction}{row['Impact']:.3f}", ln=True)
 
-    pdf.ln(8)
-    pdf.set_font("Helvetica", "I", 8)
+    for _, row in drivers_df.iloc[::-1].iterrows():
+        direction = "Increases Risk (+)" if row["Impact"] >= 0 else "Protective (-)"
+        pdf.cell(115, 7, f" - {row['Feature']}", border=1)
+        pdf.cell(71, 7, f" {direction} ({row['Impact']:+.3f})", border=1, ln=True)
+
+    # 6. Reviewing Physician / Doctor Signature Block
+    pdf.ln(10)
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Helvetica", "", 10)
+    pdf.cell(115, 6, f"Clinic / Facility: {clinic_name}")
+    pdf.cell(71, 6, "_______________________________", ln=True)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(115, 6, f"Reviewing Physician: {doctor_name}")
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.cell(71, 6, "Authorized Physician Signature & Stamp", ln=True)
+    if doctor_reg.strip():
+        pdf.set_text_color(71, 85, 105)
+        pdf.set_font("Helvetica", "", 9)
+        pdf.cell(115, 5, doctor_reg, ln=True)
+
+    # 7. Red Disclaimer Footer
+    pdf.ln(6)
+    pdf.set_font("Helvetica", "I", 8.5)
     pdf.set_text_color(217, 56, 72)
-    pdf.multi_cell(0, 5, "Disclaimer: This report is generated by a machine learning screening tool for informational purposes only and is not a clinical diagnosis. Consult a licensed cardiologist or physician.")
+    pdf.multi_cell(
+        0,
+        4.5,
+        "Disclaimer: This report is generated by a machine learning screening tool for informational purposes only and is not a clinical diagnosis. Consult a licensed cardiologist or physician.",
+    )
     return bytes(pdf.output())
 
 # ---------------------------------------------------------
@@ -275,8 +371,11 @@ slope_val = st.sidebar.selectbox("ST Slope", list(SLOPE_LABELS.keys()), index=in
 ca_val = st.sidebar.selectbox("Major Vessels Colored (0-4)", [0, 1, 2, 3, 4], index=int(patient_row["ca"]))
 thal_val = st.sidebar.selectbox("Thalassemia", list(THAL_LABELS.keys()), index=[1, 2, 3].index(int(patient_row["thal"])) if int(patient_row["thal"]) in [1, 2, 3] else 1, format_func=lambda x: THAL_LABELS[x])
 
-with st.sidebar.expander("Advanced Clinical Settings"):
+with st.sidebar.expander("Advanced Clinical & Report Settings"):
     threshold = st.slider("Decision Threshold (Recall Priority)", 0.20, 0.70, 0.42, 0.02)
+    clinic_name_input = st.text_input("Hospital / Clinic Name", value="CardioCare Heart & Vascular Institute")
+    doctor_name_input = st.text_input("Reviewing Physician Name", value="Dr. A. Mehta, MD (Cardiology)")
+    doctor_reg_input = st.text_input("Physician Registration / License No.", value="Reg. No: MCI-48291")
 
 active_input = {
     "patient_id": patient_row["patient_id"],
@@ -405,7 +504,16 @@ with tab1:
 
     dl1, dl2 = st.columns(2)
     with dl1:
-        pdf_bytes = build_patient_pdf(active_input, pred_prob, threshold, selected_model, drivers_df)
+        pdf_bytes = build_patient_pdf(
+            active_input,
+            pred_prob,
+            threshold,
+            selected_model,
+            drivers_df,
+            clinic_name=clinic_name_input,
+            doctor_name=doctor_name_input,
+            doctor_reg=doctor_reg_input,
+        )
         st.download_button(
             label="📄 Download Single-Patient PDF Clinical Report",
             data=pdf_bytes,
@@ -415,6 +523,8 @@ with tab1:
         )
     with dl2:
         record_out = active_input.copy()
+        record_out["clinic_name"] = clinic_name_input
+        record_out["reviewing_physician"] = doctor_name_input
         record_out["model_used"] = selected_model
         record_out["predicted_risk_probability"] = round(pred_prob, 4)
         record_out["risk_classification"] = "High Risk" if pred_prob >= threshold else "Low/Moderate Risk"
